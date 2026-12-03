@@ -2080,13 +2080,23 @@ export class PostgresQueueBackend
       cursor = id;
     }
 
-    let events = await this.fetchEvents(cursor);
-    if (events.length === 0) {
-      await this.waitForEvent(blockTimeout);
-      if (this.closing || this.connection.isClosing) {
-        return null as unknown as StreamReadRaw;
-      }
+    // Listen before reading, not after an empty read: an event published in
+    // between would notify nobody and only be read at the next poll, up to
+    // `blockTimeout` later. Its NOTIFY is sent when it commits, so an event
+    // the read below does not see still wakes this wait.
+    const eventWait = await this.waitForEvent(blockTimeout);
+    let events: { id: string; fields: string[] }[];
+    try {
       events = await this.fetchEvents(cursor);
+      if (events.length === 0) {
+        await eventWait.notified;
+        if (this.closing || this.connection.isClosing) {
+          return null as unknown as StreamReadRaw;
+        }
+        events = await this.fetchEvents(cursor);
+      }
+    } finally {
+      eventWait.stop();
     }
     if (events.length === 0) {
       return null as unknown as StreamReadRaw;
@@ -2145,19 +2155,25 @@ export class PostgresQueueBackend
   }
 
   /**
-   * Blocks (up to `blockTimeout` ms) until a new event is published for this
-   * queue (via `LISTEN`/`NOTIFY` on the events channel), or the timeout
-   * elapses. Used by {@link readEvents} between polls.
+   * Starts waiting (up to `blockTimeout` ms) for a new event of this queue
+   * (via `LISTEN`/`NOTIFY` on the events channel). `notified` resolves on the
+   * first such notification, when the timeout elapses or when the wait is
+   * cancelled; `stop` ends the wait early. Used by {@link readEvents}, which
+   * starts the wait before it reads so that an event published during the
+   * read is not missed.
    */
-  private async waitForEvent(blockTimeout: number): Promise<void> {
+  private async waitForEvent(
+    blockTimeout: number,
+  ): Promise<{ notified: Promise<void>; stop: () => void }> {
     if (this.closing || this.connection.isClosing) {
-      return;
+      return { notified: Promise.resolve(), stop: () => undefined };
     }
     const client = await this.ensureListeningEvents();
 
-    return new Promise(resolve => {
+    let finish!: () => void;
+    const notified = new Promise<void>(resolve => {
       let settled = false;
-      const finish = () => {
+      finish = () => {
         if (settled) {
           return;
         }
@@ -2179,6 +2195,7 @@ export class PostgresQueueBackend
       this.cancelEventWait = finish;
       client.on('notification', onNotify);
     });
+    return { notified, stop: finish };
   }
 
   /**
